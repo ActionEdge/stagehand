@@ -29,6 +29,22 @@ const DYNAMIC_FUNCTION_TAIL = "\n}";
 
 export const RUNTIME_SOURCE = createPlaywrightCompatRuntime.toString();
 
+const RUN_SELECTED_ACTIONS = `let completed = 0;
+for (const [index, action] of input.actions.entries()) {
+  const locator = stagehand.page.locator(selectors[index]);
+  switch (action.op) {
+    case "click": await locator.click(); break;
+    case "hover": await locator.hover(); break;
+    case "fill": await locator.fill(action.value); break;
+    case "type": await locator.type(action.text, action.delay === undefined ? undefined : { delay: action.delay }); break;
+    case "press": await locator.click(); await stagehand.page.keyPress(action.key); break;
+    case "select": await locator.selectOption(action.values); break;
+    default: throw new Error("Unsupported ref action: " + String(action.op));
+  }
+  completed += 1;
+}
+return { completed };`;
+
 // Snapshot IDs are `<frameOrdinal>-<backendNodeId>` (e.g. "0-7812"). Models
 // regularly copy only the backend id; accept that when it is unambiguous.
 // Every ID resolves before the first action runs.
@@ -47,21 +63,54 @@ for (const action of input.actions) {
   if (!xpath) return { staleId: action.id };
   selectors.push("xpath=" + xpath);
 }
-let completed = 0;
-for (const [index, action] of input.actions.entries()) {
-  const locator = stagehand.page.locator(selectors[index]);
-  switch (action.op) {
-    case "click": await locator.click(); break;
-    case "hover": await locator.hover(); break;
-    case "fill": await locator.fill(action.value); break;
-    case "type": await locator.type(action.text, action.delay === undefined ? undefined : { delay: action.delay }); break;
-    case "press": await locator.click(); await stagehand.page.keyPress(action.key); break;
-    case "select": await locator.selectOption(action.values); break;
-    default: throw new Error("Unsupported ref action: " + String(action.op));
+${RUN_SELECTED_ACTIONS}`;
+
+// A host with an existing page can supply pinned elements instead of a browser
+// context. The same dispatch loop handles both paths. Only static code runs.
+type FormField = { fill(value: string): Promise<void>; dispose(): Promise<void> };
+type Fill = { ref: string; value: string };
+
+const fillSelected = new AsyncFunction(
+  "stagehand",
+  "input",
+  "selectors",
+  '"use strict";\n' + RUN_SELECTED_ACTIONS,
+) as (
+  host: { page: { locator(index: number): FormField } },
+  input: { actions: { op: "fill"; value: string }[] },
+  indices: number[],
+) => Promise<{ completed: number }>;
+
+export async function fillObservedFields(
+  entries: readonly Fill[],
+  resolveObserved: (ref: string) => Promise<FormField>,
+  checkScope: () => void,
+): Promise<{ completed: number }> {
+  if (!entries.length) throw new Error("At least one field is required");
+  const fields: FormField[] = [];
+  try {
+    for (const entry of entries) {
+      checkScope();
+      if (typeof entry.value !== "string") throw new Error("Expected a text value");
+      fields.push(await resolveObserved(entry.ref));
+    }
+    const host = {
+      page: {
+        locator(index: number) {
+          checkScope();
+          return fields[index]!;
+        },
+      },
+    };
+    return await fillSelected(
+      host,
+      { actions: entries.map(({ value }) => ({ op: "fill", value })) },
+      fields.map((_, index) => index),
+    );
+  } finally {
+    await Promise.allSettled(fields.map((field) => field.dispose()));
   }
-  completed += 1;
 }
-return { completed };`;
 
 const RUN_PARAMS = ["batchStagehand", "input"];
 
